@@ -24,28 +24,31 @@ function fail(what: string, err: unknown): Response {
 async function checkDb(): Promise<Response> {
   const url = process.env.DATABASE_URL;
   if (!url) return new Response("no DATABASE_URL", { status: 503 });
-  const db = new SQL(url, { max: 1, connectionTimeout: TIMEOUT_MS / 1000 });
+  // 생성자도 try 안에 둔다. 꼴이 틀린 URL이면 생성자가 바로 던지고, 밖에 두면 503 대신 서버 기본 오류 응답이 나간다.
+  let db: SQL | undefined;
   try {
+    db = new SQL(url, { max: 1, connectionTimeout: TIMEOUT_MS / 1000 });
     await withTimeout(db`select 1`);
     return new Response("ok");
   } catch (err) {
     return fail("db", err);
   } finally {
-    db.close().catch(() => {});
+    db?.close().catch(() => {});
   }
 }
 
 async function checkCache(): Promise<Response> {
   const url = process.env.VALKEY_URL;
   if (!url) return new Response("no VALKEY_URL", { status: 503 });
-  const kv = new RedisClient(url, { autoReconnect: false, connectionTimeout: TIMEOUT_MS });
+  let kv: RedisClient | undefined;
   try {
+    kv = new RedisClient(url, { autoReconnect: false, connectionTimeout: TIMEOUT_MS });
     await withTimeout(kv.ping());
     return new Response("ok");
   } catch (err) {
     return fail("cache", err);
   } finally {
-    kv.close();
+    kv?.close();
   }
 }
 
