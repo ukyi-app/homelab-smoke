@@ -10,29 +10,68 @@ afterEach(() => {
   }
 });
 
-// 요청 하나를 처리하는 동안 콘솔로 나간 내용을 모은다. 비밀번호는 응답 본문뿐 아니라 로그로도 나가면 안 된다(README "로그에 시크릿을 쓰지 않는다").
-async function handleWithLogs(path: string): Promise<{ status: number; body: string; logs: string[] }> {
+// 요청 하나를 처리하는 동안 콘솔과 process.stdout·stderr 로 나간 내용을 모은다. 비밀번호는 응답 본문뿐 아니라 로그로도 나가면 안 된다(README "로그에 시크릿을 쓰지 않는다").
+// console.* 가 process.stdout·stderr.write 를 거친다고 기대지 않고 둘을 따로 가로챈다. 끝나면 원래 함수로 되돌린다.
+async function captureOutput<T>(run: () => Promise<T>): Promise<{ result: T; logs: string[] }> {
   const logs: string[] = [];
-  const spies = (["debug", "error", "info", "log", "warn"] as const).map((method) =>
+  const decoder = new TextDecoder();
+  const consoleSpies = (["debug", "error", "info", "log", "warn"] as const).map((method) =>
     spyOn(console, method).mockImplementation((...args: unknown[]) => {
       logs.push(args.map((a) => Bun.inspect(a)).join(" "));
     }),
   );
+  const streamSpies = [process.stdout, process.stderr].map((stream) =>
+    spyOn(stream, "write").mockImplementation(((chunk: string | Uint8Array, ...rest: unknown[]) => {
+      logs.push(typeof chunk === "string" ? chunk : decoder.decode(chunk));
+      // write(chunk, cb)·write(chunk, encoding, cb) 꼴의 완료 콜백을 기다리는 코드가 멈추지 않게 부른다.
+      const done = rest.find((a) => typeof a === "function") as (() => void) | undefined;
+      if (done) queueMicrotask(done);
+      return true;
+    }) as typeof stream.write),
+  );
   try {
-    const res = await handle(new Request(`http://app${path}`));
-    return { status: res.status, body: await res.text(), logs };
+    return { result: await run(), logs };
   } finally {
-    for (const spy of spies) spy.mockRestore();
+    for (const spy of [...consoleSpies, ...streamSpies]) spy.mockRestore();
   }
 }
 
-// 실패 경로는 로그를 남긴다. 비어 있으면 가로채기가 빗나가 비밀번호 단언이 아무것도 보지 않은 것이다.
+async function handleWithLogs(path: string): Promise<{ status: number; body: string; logs: string[] }> {
+  const { result, logs } = await captureOutput(async () => {
+    const res = await handle(new Request(`http://app${path}`));
+    return { status: res.status, body: await res.text() };
+  });
+  return { ...result, logs };
+}
+
+// 로그를 하나도 남기지 않는 실패 경로도 계약을 지킨다. 수집기가 빗나가지 않는지는 아래 대조 시험이 본다.
 function expectNoLeak(r: { status: number; body: string; logs: string[] }) {
   expect(r.status).toBe(503);
   expect(r.body).not.toContain("pw-should-not-leak");
-  expect(r.logs).not.toHaveLength(0);
   for (const line of r.logs) expect(line).not.toContain("pw-should-not-leak");
 }
+
+// 수집기 대조: 통로마다 알려진 표지를 써서 모두 잡히는지, 끝난 뒤 원래 함수로 돌아오는지 본다.
+// 이 시험이 실패하면 아래 비밀번호 시험의 로그 단언은 아무것도 보지 않은 것이다.
+test("수집기는 콘솔과 표준 출력·오류 쓰기를 모두 잡고 끝나면 되돌린다", async () => {
+  const writers = () => [console.debug, console.error, console.info, console.log, console.warn, process.stdout.write, process.stderr.write];
+  const before = writers();
+  const { logs } = await captureOutput(async () => {
+    console.debug("marker-debug");
+    console.error("marker-error");
+    console.info("marker-info");
+    console.log("marker-log");
+    console.warn("marker-warn");
+    process.stdout.write("marker-stdout\n");
+    process.stderr.write(new TextEncoder().encode("marker-stderr-bytes"));
+    await new Promise<void>((resolve) => process.stderr.write("marker-stderr-cb", () => resolve()));
+  });
+  const all = logs.join("\n");
+  for (const marker of ["debug", "error", "info", "log", "warn", "stdout", "stderr-bytes", "stderr-cb"]) {
+    expect(all).toContain(`marker-${marker}`);
+  }
+  writers().forEach((fn, i) => expect(fn).toBe(before[i]));
+});
 
 test("/healthz는 200 ok", async () => {
   const res = await handle(new Request("http://app/healthz"));
